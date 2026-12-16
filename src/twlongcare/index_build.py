@@ -1,7 +1,7 @@
-"""建立檢索索引：chromadb（向量）+ bm25s（關鍵詞），供 hybrid 檢索使用。
+"""建立檢索索引：NumPy 精確餘弦檢索（向量）+ bm25s（關鍵詞），供 hybrid 檢索使用。
 
 流程：laws.json → chunking（GTAIDE tokenizer 計數，chunk 與模型無關）→
-Contextual 摘要前置（可關閉）→ 向量入 chroma、合成文字入 bm25s。
+Contextual 摘要前置（可關閉）→ 向量寫入獨立快照、合成文字入 bm25s。
 
 從 `scripts/build_index.py` 抽出（Phase 7），比照 Phase 6 `pipeline.py` 先例：
 CLI（`scripts/build_index.py`）與 `retriever.py`（HF Space 冷啟動自動建索引）
@@ -37,7 +37,7 @@ from .knowledge_base import (
     build_law_manifest,
 )
 
-CHROMA_DIR = DATA_DIR / "chroma"
+CHROMA_DIR = DATA_DIR / "exact_vectors"
 BM25_DIR = DATA_DIR / "bm25s"
 CACHE_PATH = DATA_DIR / "contextual_cache.json"
 USERDICT_PATH = Path(__file__).resolve().parent / "legal_userdict.txt"
@@ -112,7 +112,7 @@ def build_chroma(
 ) -> str:
     """embedder 由呼叫端提供時重用（Space 自動建索引重用 HybridRetriever 已載入
     的實例，省一次模型載入）；未提供時依 embedding_key/dim 自行載入（CLI 用）。"""
-    import chromadb
+    from twlongcare import exact_store
 
     settings = get_settings()
     if embedder is None:
@@ -127,7 +127,7 @@ def build_chroma(
     actual_dim = len(vectors[0])
 
     name = f"{embedding_key}_{actual_dim}_{'ctx' if contextual else 'noctx'}"
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    client = exact_store.PersistentClient(path=str(CHROMA_DIR))
     try:
         client.delete_collection(name)
     except Exception:  # noqa: BLE001 - 不存在即略過
@@ -187,14 +187,14 @@ def build_chroma_incremental(
 ) -> tuple[str, int, int, int]:
     """Build a new immutable collection while reusing unchanged embeddings.
 
-    Chroma collections are versioned instead of mutated in place.  Documents
+    Exact cosine snapshots are versioned instead of mutated in place.  Documents
     whose composite text is unchanged copy their previous vector; only changed
     or new chunks call the embedding model.  The previous collection remains
     available for rollback.
     """
-    import chromadb
+    from twlongcare import exact_store
 
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    client = exact_store.PersistentClient(path=str(CHROMA_DIR))
     previous_vectors: dict[str, list[float]] = {}
     previous_documents: dict[str, str] = {}
     if previous_collection_name:
@@ -287,20 +287,21 @@ def run_retrieval_regression(
 ) -> dict:
     """Locked, generation-free candidate recall check before index activation."""
     import bm25s
-    import chromadb
+    from twlongcare import exact_store
 
     from .retriever import BM25_TOP_K, VECTOR_TOP_K, rrf_fuse
 
     testset = json.loads(testset_path.read_text(encoding="utf-8"))
     items = list(testset["items"])
-    collection = chromadb.PersistentClient(path=str(CHROMA_DIR)).get_collection(
+    collection = exact_store.PersistentClient(path=str(CHROMA_DIR)).get_collection(
         collection_name
     )
     bm25 = bm25s.BM25.load(str(bm25_dir))
     bm25_ids = json.loads(
         (bm25_dir / "chunk_ids.json").read_text(encoding="utf-8")
     )
-    query_vectors = embedder.embed_documents([item["question"] for item in items])
+    collection.validate_ids(bm25_ids)
+    query_vectors = [embedder.embed_query(item["question"]) for item in items]
     raw: list[dict] = []
     hits = 0
     for item, vector in zip(items, query_vectors):
@@ -336,6 +337,7 @@ def run_retrieval_regression(
     recall = hits / len(items) if items else 0.0
     return {
         "name": "locked_hybrid_candidate_recall_at_20",
+        "encoding": "query",
         "testset": (
             testset_path.relative_to(DATA_DIR.parent).as_posix()
             if testset_path.is_relative_to(DATA_DIR.parent)
@@ -378,9 +380,9 @@ def build_versioned_index(
             if not candidate_bm25.is_absolute():
                 candidate_bm25 = DATA_DIR / candidate_bm25
             try:
-                import chromadb
+                from twlongcare import exact_store
 
-                collection = chromadb.PersistentClient(
+                collection = exact_store.PersistentClient(
                     path=str(CHROMA_DIR)
                 ).get_collection(previous["collection_name"])
                 if (
@@ -388,7 +390,7 @@ def build_versioned_index(
                     and (candidate_bm25 / "chunk_ids.json").exists()
                 ):
                     manifest_updated = False
-                    if force_regression:
+                    if force_regression or previous.get("regression", {}).get("encoding") != "query":
                         if embedder is None:
                             model_id = (
                                 settings.embedding_model
@@ -539,7 +541,7 @@ def build_index(
     embedding_key: str = "gtaide", dim: int | None = None, contextual: bool = True,
     confirm_cost: bool = False, embedder=None,
 ) -> str:
-    """完整建一次索引（chroma + bm25s），回傳 chroma collection 名稱。
+    """完整建一次索引（exact cosine + bm25s），回傳 vector collection 名稱。
 
     CLI（`scripts/build_index.py`）與 `retriever.py` 的 Space 冷啟動自動建索引
     共用本函式；差異只在 `embedder`（有無重用既有實例）與 `confirm_cost`。
@@ -554,7 +556,7 @@ def build_index(
     texts = [composite_text(c, summaries.get(c.chunk_id)) for c in chunks]
 
     coll_name = build_chroma(chunks, texts, embedding_key, dim, contextual, embedder=embedder)
-    print(f"chroma collection：{coll_name}（{len(chunks)} 筆）")
+    print(f"vector collection：{coll_name}（{len(chunks)} 筆）")
     bm25_dir = build_bm25(chunks, texts, contextual)
     try:
         bm25_display = bm25_dir.relative_to(DATA_DIR.parent)

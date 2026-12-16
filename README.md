@@ -129,13 +129,24 @@ closure 沒有重抓或更新任何法律內容。
 
 ### 1. 環境初始化與檢索索引建置
 
+目前的向量檢索以 NumPy 計算精確餘弦相似度，適用於本專案的小型凍結語料。
+文件與問題分別使用 GTAIDE 的文件與查詢編碼。既有評測報告保留原值，
+版本化索引的回歸檢查會記錄問題所用的編碼，首次遇到舊紀錄時重新檢查。
+
+新索引寫入 `data/exact_vectors/`，不會直接讀取舊的 `data/chroma/`。
+升級時請在獨立的空白資料目錄驗證，保留舊版資料與程式供回復。若使用
+`RAG_DATA_DIR`，請掛載可寫入的目錄，啟動期間只使用一個寫入程序。
+儲存空間若不支援硬連結，向量快照會改用排他建立，已存在的檔案不會被同名寫入覆蓋。
+BM25 和向量索引必須有相同的段落 ID。第一次載入模型需要取得 GTAIDE 的讀取權限。
+
+
 ```powershell
 # 安裝依賴與設定環境變數
 uv sync
 copy .env.example .env
 
 # 使用 repository 內封存的法律快照建置混合檢索索引
-uv run python scripts/build_index.py
+uv run python scripts/build_index.py --versioned --force-regression
 ```
 
 ### 2. 啟動 Web UI Demo 與執行單元測試

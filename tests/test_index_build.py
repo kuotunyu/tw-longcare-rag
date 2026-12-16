@@ -97,10 +97,10 @@ def test_build_index_with_external_embedder_produces_loadable_index(
     不打 API）+ 外部提供的 embedder，驗證 chroma collection 與 bm25s 都真的建好、
     可重新載入——這是 retriever.py 自動建索引路徑實際依賴的公開介面。"""
     import bm25s
-    import chromadb
+    from twlongcare import exact_store
     import twlongcare.index_build as index_build
 
-    monkeypatch.setattr(index_build, "CHROMA_DIR", tmp_path / "chroma")
+    monkeypatch.setattr(index_build, "CHROMA_DIR", tmp_path / "exact_vectors")
     monkeypatch.setattr(index_build, "BM25_DIR", tmp_path / "bm25s")
 
     coll_name = build_index(
@@ -108,7 +108,7 @@ def test_build_index_with_external_embedder_produces_loadable_index(
         embedder=_StubEmbedder(),
     )
 
-    client = chromadb.PersistentClient(path=str(tmp_path / "chroma"))
+    client = exact_store.PersistentClient(path=str(tmp_path / "exact_vectors"))
     coll = client.get_collection(coll_name)
     assert coll.count() > 0
 
@@ -118,10 +118,10 @@ def test_build_index_with_external_embedder_produces_loadable_index(
 
 
 def test_versioned_chroma_reuses_only_unchanged_embeddings(tmp_path, monkeypatch):
-    import chromadb
+    from twlongcare import exact_store
     import twlongcare.index_build as index_build
 
-    monkeypatch.setattr(index_build, "CHROMA_DIR", tmp_path / "chroma")
+    monkeypatch.setattr(index_build, "CHROMA_DIR", tmp_path / "exact_vectors")
 
     class RecordingEmbedder:
         def __init__(self):
@@ -154,7 +154,7 @@ def test_versioned_chroma_reuses_only_unchanged_embeddings(tmp_path, monkeypatch
     )
     assert (reused, embedded) == (1, 1)
     assert embedder.calls[-1] == ["乙已修正"]
-    assert chromadb.PersistentClient(path=str(tmp_path / "chroma")).get_collection(
+    assert exact_store.PersistentClient(path=str(tmp_path / "exact_vectors")).get_collection(
         second_name
     ).count() == 2
 
@@ -167,8 +167,44 @@ def test_versioned_chroma_reuses_only_unchanged_embeddings(tmp_path, monkeypatch
         embedder=embedder,
         previous_collection_name=second_name,
     )
-    client = chromadb.PersistentClient(path=str(tmp_path / "chroma"))
+    client = exact_store.PersistentClient(path=str(tmp_path / "exact_vectors"))
     assert repair_name != second_name
     assert (reused, embedded) == (2, 0)
     assert client.get_collection(second_name).count() == 2
     assert client.get_collection(repair_name).count() == 2
+
+def test_regression_uses_query_prompt(tmp_path, monkeypatch):
+    import twlongcare.index_build as ib
+    from twlongcare import exact_store
+
+    class QueryOnly:
+        def __init__(self):
+            self.seen = []
+
+        def embed_query(self, text):
+            self.seen.append(text)
+            return [1., 0.]
+
+        def embed_documents(self, texts):
+            raise AssertionError("Questions require query encoding")
+
+    monkeypatch.setattr(ib, "CHROMA_DIR", tmp_path / "exact_vectors")
+    chunks = [_chunk("a", "交通接送"), _chunk("b", "居家服務")]
+    docs = [c.text for c in chunks]
+    sparse = ib.build_bm25(chunks, docs, False, tmp_path / "bm")
+    coll = exact_store.PersistentClient(ib.CHROMA_DIR).create_collection(
+        "test", {"hnsw:space": "cosine"}
+    )
+    coll.add(["a", "b"], [[1., 0.], [0., 1.]], docs,
+             [{"parent_id": "a"}, {"parent_id": "b"}])
+    path = tmp_path / "questions.json"
+    path.write_text(json.dumps({"items": [
+        {"id": 1, "question": "交通接送", "expected_parent_ids": ["a"]},
+        {"id": 2, "question": "居家服務", "expected_parent_ids": ["unrelated"]},
+    ]}), encoding="utf8")
+    enc = QueryOnly()
+    result = ib.run_retrieval_regression("test", sparse, enc, testset_path=path)
+    assert enc.seen == ["交通接送", "居家服務"]
+    assert result["encoding"] == "query"
+    assert result["recall_at_20"] == 0.5
+    assert not result["passed"]
