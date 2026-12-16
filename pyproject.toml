@@ -6,8 +6,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 dependencies = [
+    "numpy>=1.26",
     "bm25s>=0.3.9",
-    "chromadb>=1.5.9",
     "deepeval>=2.9.3",
     "gradio>=6",
     "huggingface-hub>=1.24.0",
@@ -29,12 +29,12 @@ dev = [
 ]
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu130" }
 
 [build-system]
 requires = ["hatchling"]

@@ -96,7 +96,7 @@ class HybridRetriever:
         device: str | None = None,
     ) -> None:
         import bm25s
-        import chromadb
+        from twlongcare import exact_store
 
         settings = get_settings()
         self.use_rerank = use_rerank
@@ -113,7 +113,7 @@ class HybridRetriever:
         probe_dim = len(self._embedder.embed_query("試"))
         ctx = "ctx" if contextual else "noctx"
         legacy_collection_name = f"{embedding_key}_{probe_dim}_{ctx}"
-        client = chromadb.PersistentClient(path=str(DATA_DIR / "chroma"))
+        client = exact_store.PersistentClient(path=str(DATA_DIR / "exact_vectors"))
         legacy_bm25_dir = DATA_DIR / "bm25s" / ctx
         active_collection_name = legacy_collection_name
         active_bm25_dir = legacy_bm25_dir
@@ -150,6 +150,7 @@ class HybridRetriever:
             bm25_ids = json.loads(
                 (bm25_dir / "chunk_ids.json").read_text(encoding="utf-8")
             )
+            collection.validate_ids(bm25_ids)
             return collection, bm25, bm25_ids
 
         try:
