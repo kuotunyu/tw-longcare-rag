@@ -1,5 +1,7 @@
 """Phase 3：grounding.py 分句 splitter 與 judge 純函式測試（不打模型）。"""
 
+import json
+
 from twlongcare.grounding import (
     GroundingResult,
     REFUSAL_FINAL_TEXT,
@@ -7,9 +9,11 @@ from twlongcare.grounding import (
     SentenceVerdict,
     _is_substantive,
     apply_grounding,
+    log_grounding,
     should_refuse_before_generation,
     split_sentences,
 )
+from twlongcare.observability import redact_pii
 from twlongcare.retriever import RetrievedChunk
 
 
@@ -249,3 +253,46 @@ def test_apply_grounding_missing_verdict_index_defaults_unsupported() -> None:
     result = apply_grounding(text, retrieved=[], lookup=None, model=model)
     assert result.removed_count == 1
     assert result.final_text == REFUSAL_FINAL_TEXT
+
+
+# ---------- 查核紀錄的去識別化 ----------
+
+def test_redact_pii_handles_values_next_to_chinese_characters() -> None:
+    """中文與英數字相連、沒有空格時也要遮蔽；一般金額與日期不受影響。"""
+    text = redact_pii("我的信箱是test@example.com，電話0912-345-678，身分證A123456789")
+    assert text == "我的信箱是[EMAIL]，電話[PHONE]，身分證[NATIONAL_ID]"
+    kept = "每月10020元，2026-12-22 起適用第8-1條，府社長字第11300123456號"
+    assert redact_pii(kept) == kept
+
+
+def test_log_grounding_redacts_common_identifiers(tmp_path) -> None:
+    """查核紀錄與 trace 同樣去識別化，問題、回答與逐句內容都不留原文。"""
+    pii = "A123456789、0912345678、test@example.com"
+    log_path = tmp_path / "grounding" / "fake.jsonl"
+    log_grounding(
+        log_path,
+        f"我的資料是 {pii}，可以申請嗎？",
+        "fake",
+        GroundingResult(
+            original_text=f"原始回答提到 {pii}。",
+            final_text=f"最終回答提到 {pii}。",
+            verdicts=[SentenceVerdict(f"這句提到 {pii}。", True, "甲法 §1", f"理由提到 {pii}")],
+        ),
+    )
+
+    line = log_path.read_text(encoding="utf-8")
+    for raw in pii.split("、"):
+        assert raw not in line
+    record = json.loads(line)
+    masked = "[NATIONAL_ID]、[PHONE]、[EMAIL]"
+    assert record["question"] == f"我的資料是 {masked}，可以申請嗎？"
+    assert record["original_text"] == f"原始回答提到 {masked}。"
+    assert record["final_text"] == f"最終回答提到 {masked}。"
+    assert record["verdicts"] == [
+        {
+            "sentence": f"這句提到 {masked}。",
+            "supported": True,
+            "article_no": "甲法 §1",
+            "reason": f"理由提到 {masked}",
+        }
+    ]
