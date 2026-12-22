@@ -10,7 +10,8 @@ Phase 7：加 HF Space 環境感知（`SPACE_ID` 環境變數由 Space 執行時
 provider 只留雲端；embedding 只留 gtaide（bge-m3 對照基準留給本機評估，
 避免 Space 冷啟動要多載一個約 2GB 的模型）；索引在啟動時預先建好（自動
 建索引邏輯在 `retriever.py`／`index_build.py`），不讓第一位訪客等；另加
-每 session 題數上限與 queue 併發上限做基本濫用防護。
+每 session 題數上限、全站共用的每小時與每 24 小時題數上限、題目長度上限
+與 queue 併發上限做基本濫用防護。Space 上不寫入 trace 與 grounding 紀錄。
 
 Phase 7+（作者實測回饋）：生成期間切出去做別的事、回來常找不到答案在哪——
 `show_loading()` 在 `handle_question()` 之前先跑一步，立刻把答案區換成明顯的
@@ -29,7 +30,9 @@ import html
 import os
 import re
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 # HF Space 只跑 `pip install -r requirements.txt`，不會把本專案自己的
@@ -50,6 +53,50 @@ from twlongcare.runtime_storage import bootstrap_runtime_data
 
 IS_SPACE = bool(os.environ.get("SPACE_ID"))
 MAX_QUESTIONS_PER_SESSION = 20  # Space 濫用防護；本機開發不受限
+MAX_QUESTION_CHARS = 500  # 同上，在 handle_question 檢查（API 呼叫不經過輸入框）
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    """讀正整數環境變數；沒設、格式錯誤或非正數都用預設值，不會變成無上限。"""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+class DemoQuestionLimiter:
+    """全站共用的題數上限（滑動時間窗）。
+
+    gr.State 的計數在重新整理或直接呼叫 API 時會歸零，擋不住大量呼叫，所以
+    另外在程序內共用一份計數。只存在記憶體，程序重啟後重新計算。
+    """
+
+    def __init__(self, hourly: int, daily: int, clock=time.monotonic) -> None:
+        self.hourly = hourly
+        self.daily = daily
+        self._clock = clock
+        self._timestamps: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> str | None:
+        """有額度就記一題並回傳 None；已滿則回傳是哪個上限，且不計數。"""
+        with self._lock:
+            now = self._clock()
+            while self._timestamps and now - self._timestamps[0] >= 86400:
+                self._timestamps.popleft()
+            if len(self._timestamps) >= self.daily:
+                return f"每 24 小時 {self.daily} 次"
+            if sum(now - t < 3600 for t in self._timestamps) >= self.hourly:
+                return f"每小時 {self.hourly} 次"
+            self._timestamps.append(now)
+            return None
+
+
+_demo_limiter = DemoQuestionLimiter(
+    hourly=_positive_int_env("LONGCARE_DEMO_HOURLY_QUESTIONS", 40),
+    daily=_positive_int_env("LONGCARE_DEMO_DAILY_QUESTIONS", 200),
+)
 
 DISCLAIMER = (
     "⚠️ Frozen portfolio prototype；使用固定歷史快照，不是現行法規來源，"
@@ -60,11 +107,14 @@ SPACE_NOTICE = (
     "🌐 這是公開線上 Demo：檢索仍使用台灣 TAIDE 模型（embeddinggemma-GTAIDE），"
     "但免費 Space 硬體無法執行本機 12B 生成模型，回答固定使用雲端模型。"
     "若想實測本機 TAIDE 生成效果，請見 GitHub 專案說明自行執行。"
-    f"（本頁每個瀏覽器分頁最多可提問 {MAX_QUESTIONS_PER_SESSION} 次）"
+    f"（每個瀏覽器分頁最多可提問 {MAX_QUESTIONS_PER_SESSION} 次；"
+    f"所有訪客合計每小時最多 {_demo_limiter.hourly} 次、"
+    f"每 24 小時最多 {_demo_limiter.daily} 次；"
+    f"每個問題最多 {MAX_QUESTION_CHARS} 字）"
 )
 SPACE_PRIVACY_NOTICE = (
-    "🔒 問題會送往畫面所選的雲端模型；執行期 trace 預設做常見個資的 "
-    "best-effort 去識別化，但不是完整 DLP。請勿輸入姓名、電話、身分證字號、"
+    "🔒 問題會以原文送往畫面所選的雲端模型（Google Gemini 或 OpenAI）；"
+    "這個 Space 不會把問題或回答寫入紀錄檔。請勿輸入姓名、電話、身分證字號、"
     "地址、病歷或其他敏感資料。"
 )
 EMPTY_HINT = (
@@ -218,26 +268,40 @@ def handle_question(question: str, provider: str, embedding: str, session_count:
     if not question:
         return EMPTY_HINT, "", "", session_count
 
-    if IS_SPACE and session_count >= MAX_QUESTIONS_PER_SESSION:
-        message = (
-            f"這個瀏覽器分頁已提問 {MAX_QUESTIONS_PER_SESSION} 次，"
-            "這是公開 Demo 的免費資源保護措施；請重新整理頁面開新的一輪，"
-            "或參考 GitHub 說明在本機執行不受此限制。"
-        )
-        return f'<p class="notice notice-error">⚠️ {message}</p>', "", "", session_count
+    if IS_SPACE:
+        message = None
+        if len(question) > MAX_QUESTION_CHARS:
+            message = (
+                f"問題最多 {MAX_QUESTION_CHARS} 字，目前有 {len(question)} 字，"
+                "請縮短後再送出。"
+            )
+        elif session_count >= MAX_QUESTIONS_PER_SESSION:
+            message = (
+                f"這個瀏覽器分頁已提問 {MAX_QUESTIONS_PER_SESSION} 次，"
+                "這是公開 Demo 的免費資源保護措施；"
+                "可參考 GitHub 說明在本機執行，不受此限制。"
+            )
+        elif limit := _demo_limiter.try_acquire():
+            message = (
+                f"這個公開 Demo 已達所有訪客合計{limit}的上限；"
+                "請過一段時間再試，或參考 GitHub 說明在本機執行，不受此限制。"
+            )
+        if message:
+            return f'<p class="notice notice-error">⚠️ {message}</p>', "", "", session_count
 
     session_count += 1
     try:
         retriever = get_retriever(embedding)
         result = run_pipeline(
             question, retriever, _lookup, provider=provider, graph=_graph,
+            trace_writer=False if IS_SPACE else None,  # Space 不留訪客的問題與回答
         )
     except Exception as e:  # noqa: BLE001 - 介面層攤出友善訊息，完整錯誤留給終端機
         print(f"[app] 查詢失敗（provider={provider}）：{e!r}", file=sys.stderr)
         message = html.escape(_friendly_error_message(provider, e))
         return f'<p class="notice notice-error">⚠️ {message}</p>', "", "", session_count
 
-    if result.grounding is not None:
+    if result.grounding is not None and not IS_SPACE:
         log_grounding(LOGS_DIR / "grounding" / f"{provider}.jsonl",
                       question, provider, result.grounding)
 
@@ -523,4 +587,6 @@ def build_app() -> gr.Blocks:
 
 if __name__ == "__main__":
     app = build_app()
-    app.launch(css=CUSTOM_CSS, footer_links=["gradio", "settings"])
+    # 沒有上傳功能，但 Gradio 一律開放 /upload：max_file_size=1（位元組）擋掉上傳
+    app.launch(css=CUSTOM_CSS, footer_links=["gradio", "settings"], run_history=False,
+               max_file_size=1)

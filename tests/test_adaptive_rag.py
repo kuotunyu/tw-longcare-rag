@@ -1,3 +1,4 @@
+import hashlib
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -235,8 +236,9 @@ def test_jsonl_trace_schema(tmp_path):
 
 
 def test_trace_policy_redacts_pii_and_retains_query_hash(tmp_path):
+    query = "請聯絡王小姐 0912-345-678，信箱 user@example.com"
     trace = QueryTrace.start(
-        "請聯絡王小姐 0912-345-678，信箱 user@example.com",
+        query,
         request_id="request-private",
         run_id="run-private",
     )
@@ -251,7 +253,10 @@ def test_trace_policy_redacts_pii_and_retains_query_hash(tmp_path):
     assert "user@example.com" not in record["original_query"]
     assert "[PHONE]" in record["original_query"]
     assert "[EMAIL]" in record["original_query"]
-    assert len(record["privacy"]["query_sha256"]) == 64
+    # 雜湊只能由已遮蔽的文字算出，否則可窮舉號碼反推原文
+    digest = record["privacy"]["query_sha256"]
+    assert digest == hashlib.sha256(record["original_query"].encode("utf-8")).hexdigest()
+    assert digest != hashlib.sha256(query.encode("utf-8")).hexdigest()
 
 
 def test_trace_sampling_keeps_errors_and_retention_is_atomic(tmp_path):
