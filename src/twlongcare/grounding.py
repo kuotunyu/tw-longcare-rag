@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .generate import REFUSAL_TEXT, LawsLookup, dedup_articles
 from .llm_text import extract_text
+from .observability import redact_pii
 from .retriever import RetrievedChunk
 
 # ---------- 分句 ----------
@@ -379,23 +380,26 @@ def apply_grounding(
 def log_grounding(
     log_path: Path, question: str, provider: str, result: GroundingResult
 ) -> None:
-    """差異記錄，供事後稽核（logs/grounding/*.jsonl，不進 git）。"""
+    """差異記錄，供事後稽核（logs/grounding/*.jsonl，不進 git）。
+
+    問題、回答與逐句內容寫入前先經 redact_pii 去識別化，與 trace 相同。
+    """
     import datetime
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-        "question": question,
+        "question": redact_pii(question),
         "provider": provider,
-        "original_text": result.original_text,
-        "final_text": result.final_text,
+        "original_text": redact_pii(result.original_text),
+        "final_text": redact_pii(result.final_text),
         "removed_count": result.removed_count,
         "verdicts": [
             {
-                "sentence": v.sentence,
+                "sentence": redact_pii(v.sentence),
                 "supported": v.supported,
                 "article_no": v.article_no,
-                "reason": v.reason,
+                "reason": redact_pii(v.reason),
             }
             for v in result.verdicts
         ],

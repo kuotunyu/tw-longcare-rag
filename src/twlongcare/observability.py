@@ -140,10 +140,12 @@ def active_law_version() -> str:
         return "manifest-unreadable"
 
 
-_EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
-_NATIONAL_ID_RE = re.compile(r"(?i)\b[A-Z][12]\d{8}\b")
+# \b does not match between a Chinese character and a letter, so use ASCII lookarounds.
+_EMAIL_RE = re.compile(r"(?i)(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9])")
+_NATIONAL_ID_RE = re.compile(r"(?i)(?<![A-Z0-9])[A-Z][12]\d{8}(?!\d)")
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+?886[-\s]?)?(?:0?\d{1,2}[-\s]?)?\d{3,4}[-\s]?\d{3,4}(?!\d)"
+    r"(?<!\d)(?:\+?886[-\s]?(?:0?\d{1,3}[-\s]?)?|0\d{1,3}[-\s]?|\d{1,2}[-\s]?)?"
+    r"\d{3,4}[-\s]?\d{3,4}(?!\d)"
 )
 _ADDRESS_RE = re.compile(
     r"[\u4e00-\u9fff]{2,}(?:縣|市)[\u4e00-\u9fff0-9\-]{1,30}"

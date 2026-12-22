@@ -30,9 +30,9 @@ Grounding，並保留可重現的評估與 trace 證據。系統能提供法條�
 2. **條文關聯拓樸與跨章節擴展 (Citation Graph & RAPTOR-lite)**：
    採用 RAPTOR-lite 進行章節結構化摘要，並透過 Citation Graph 一階擴展捕捉跨法條關聯性。
 3. **有界修正與誠實拒答門控 (Pre-Generation Gate)**：
-   依據檢索信心度決策：高信心度直接回答、中信心度發起最多一次 Query Refinement、低信心度或無證據時轉介 1966 專線誠實拒答。
+   預設路徑只用單一拒答門檻：無檢索結果或 reranker top-1 低於 0.636 時，轉介 1966 專線誠實拒答。選用的 adaptive 流程在證據不足時最多發起一次 Query Refinement，補查後仍不足才拒答。
 4. **生成後逐句校驗 (Post-Generation Grounding)**：
-   生成內容與原始檢索法條進行獨立模型評級 (Grading) 與逐句比對，自動剔除缺乏證據支持的句子。
+   以另一次模型呼叫（預設與生成使用同一個模型），將生成內容與原始檢索法條逐句比對評級 (Grading)，自動剔除缺乏證據支持的句子。
 
 ---
 
@@ -51,9 +51,9 @@ flowchart TD
     subgraph Stage2 ["階段二：信心度門控與生成校驗"]
         direction LR
         CE --> Gate{"6. 信心度門控<br/>(Pre-Gen Gate)"}
-        Gate -->|"高信心 (>=80%)"| Gen["7. 發送條文至 LLM<br/>(上下文生成)"] --> Post["9. 逐句 Grounding 校驗<br/>(過濾無證據句子)"] --> Out[("10. 精確回答與法條引用<br/>(輸出結果)")]
-        Gate -->|"中信心 (60-79%)"| Ref["8. Query Refinement<br/>(最多重檢索 1 次)"] --> H
-        Gate -->|"低信心 (<60%)"| Rej(["8. 誠實拒答<br/>(轉介 1966 專線)"])
+        Gate -->|"證據足夠<br/>(top-1 >= 0.69，補查後 >= 0.60，<br/>且其他訊號一致)"| Gen["7. 發送條文至 LLM<br/>(上下文生成)"] --> Post["9. 逐句 Grounding 校驗<br/>(過濾無證據句子)"] --> Out[("10. 精確回答與法條引用<br/>(輸出結果)")]
+        Gate -->|"不足或不確定"| Ref["8. Query Refinement<br/>(最多重檢索 1 次)"] --> H
+        Gate -->|"補查後仍不足<br/>(如 top-1 < 0.60)"| Rej(["8. 誠實拒答<br/>(轉介 1966 專線)"])
     end
 
     Stage1 --> Stage2
@@ -70,6 +70,8 @@ flowchart TD
     style Stage2 fill:#fffcf0,stroke:#f59f00,stroke-width:2px,stroke-dasharray: 4 4
 ```
 
+圖中的門控與補查是選用的 adaptive 流程，top-1 為 reranker 分數；預設路徑不做 Query Refinement，只用單一拒答門檻 0.636。
+
 ### 2. 有界修正檢索與 Grounding 檢索時序 (Sequence Diagram)
 
 ```mermaid
@@ -84,7 +86,7 @@ sequenceDiagram
     User->>Gate: 1. 提問 (如: 看護補助)
     Gate->>Engine: 2. 混合檢索 (BM25 + Dense + Reranker)
     Engine-->>Gate: 3. 候選法條與信心度
-    Note over Gate,Engine: 信心度中等 (70%) ➔ 觸發 Query Refinement 重檢索
+    Note over Gate,Engine: 選用的 adaptive 流程在證據不足時 ➔ 觸發 Query Refinement 重檢索
     Gate->>Engine: 4. 關鍵字二次重檢索
     Engine-->>Gate: 5. 精確補強法條 (Hit@5 100%)
     Gate->>LLM: 6. 發送完整法理上下文
