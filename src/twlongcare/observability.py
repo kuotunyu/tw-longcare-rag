@@ -218,9 +218,10 @@ class TracePolicy:
 
     def prepare(self, record: dict[str, Any]) -> dict[str, Any]:
         copied = json.loads(json.dumps(record, ensure_ascii=False))
-        original_query = str(copied.get("original_query", ""))
         if self.redact_pii:
             copied = _redact_value(copied)
+        # 去識別化之後才算雜湊，否則可用雜湊反推被遮蔽的電話或身分證字號
+        original_query = str(copied.get("original_query", ""))
         copied["privacy"] = {
             "pii_redacted": self.redact_pii,
             "query_sha256": hashlib.sha256(

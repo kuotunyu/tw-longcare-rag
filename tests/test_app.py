@@ -1,8 +1,13 @@
 """Phase 6：app.py 的引用展開 HTML 渲染純函式測試（不啟動 Gradio 伺服器）。"""
 
+import ast
 import importlib.util
 
+import pytest
+
 from twlongcare.config import REPO_ROOT
+from twlongcare.grounding import GroundingResult
+from twlongcare.pipeline import PipelineResult
 
 _spec = importlib.util.spec_from_file_location("app", REPO_ROOT / "app.py")
 app = importlib.util.module_from_spec(_spec)
@@ -208,6 +213,7 @@ def test_handle_question_blocks_after_session_limit_on_space(monkeypatch):
     assert f"{app.MAX_QUESTIONS_PER_SESSION}" in answer
     assert retrieved == "" and related == ""
     assert count == app.MAX_QUESTIONS_PER_SESSION  # 未消耗額度（本來就已達上限）
+    assert "重新整理" not in answer  # 不教訪客怎麼繞過上限
 
 
 def test_handle_question_session_limit_not_enforced_locally(monkeypatch):
@@ -220,6 +226,128 @@ def test_handle_question_session_limit_not_enforced_locally(monkeypatch):
         session_count=app.MAX_QUESTIONS_PER_SESSION + 5,
     )
     assert f"已提問 {app.MAX_QUESTIONS_PER_SESSION}" not in answer
+
+
+def _stub_pipeline(monkeypatch, *, is_space, hourly=40, daily=200, clock=lambda: 0.0):
+    """換掉檢索器與管線，回傳每次呼叫管線時收到的 (問題, 參數)。"""
+    calls = []
+
+    def fake_run_pipeline(question, *_args, **kwargs):
+        calls.append((question, kwargs))
+        return PipelineResult(
+            question=question, rewritten_query=question, answer_text="回答",
+            grounding=GroundingResult("回答", "回答"),
+        )
+
+    monkeypatch.setattr(app, "IS_SPACE", is_space)
+    monkeypatch.setattr(app, "get_retriever", lambda _embedding: None)
+    monkeypatch.setattr(app, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(
+        app, "_demo_limiter", app.DemoQuestionLimiter(hourly, daily, clock=clock)
+    )
+    return calls
+
+
+def test_space_shared_limits_refuse_without_calling_pipeline(monkeypatch, tmp_path):
+    """每次都帶 session_count=0（等同重新整理或直接呼叫 API），仍受全站上限限制；
+    時間窗滑過後恢復，被拒絕的題目不計數。"""
+    now = [0.0]
+    monkeypatch.setattr(app, "LOGS_DIR", tmp_path)
+    calls = _stub_pipeline(
+        monkeypatch, is_space=True, hourly=2, daily=3, clock=lambda: now[0]
+    )
+
+    def ask():
+        return app.handle_question("幾歲可以申請長照服務", "gemini", "gtaide", 0)
+
+    assert [ask()[3] for _ in range(2)] == [1, 1]
+    for _ in range(3):  # 被拒絕的題目若被計數，下一小時就會直接撞到每日上限
+        answer, retrieved, related, count = ask()
+        assert "每小時 2 次" in answer and "notice-error" in answer
+        assert (retrieved, related, count) == ("", "", 0)
+    assert len(calls) == 2
+
+    now[0] = 3600.0
+    assert ask()[3] == 1
+    now[0] = 7200.0
+    assert "每 24 小時 3 次" in ask()[0]
+    assert len(calls) == 3
+
+    now[0] = 86400.0
+    assert ask()[3] == 1
+    assert len(calls) == 4
+
+
+def test_space_refuses_overlong_question_before_pipeline(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "LOGS_DIR", tmp_path)
+    calls = _stub_pipeline(monkeypatch, is_space=True, hourly=1)
+    answer, retrieved, related, count = app.handle_question("長" * 501, "gemini", "gtaide", 0)
+    assert "最多 500 字" in answer and "notice-error" in answer
+    assert (retrieved, related, count) == ("", "", 0)
+    assert calls == []
+    # 剛好 500 字可以送出，而且剛才被拒絕的那題沒有用掉額度
+    assert app.handle_question("長" * 500, "gemini", "gtaide", 0)[3] == 1
+    assert len(calls) == 1
+
+
+def test_shared_and_length_limits_not_enforced_locally(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "LOGS_DIR", tmp_path)
+    calls = _stub_pipeline(monkeypatch, is_space=False, hourly=1, daily=1)
+    for _ in range(3):
+        app.handle_question("長" * 501, "ollama", "gtaide", 0)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("hourly", "daily", "expected"),
+    [
+        (None, None, (40, 200)),
+        ("5", "9", (5, 9)),
+        ("0", "-1", (40, 200)),
+        ("", "abc", (40, 200)),
+    ],
+)
+def test_demo_limits_env_never_becomes_unlimited(monkeypatch, hourly, daily, expected):
+    for name, value in (
+        ("LONGCARE_DEMO_HOURLY_QUESTIONS", hourly),
+        ("LONGCARE_DEMO_DAILY_QUESTIONS", daily),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    fresh = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(fresh)
+    assert (fresh._demo_limiter.hourly, fresh._demo_limiter.daily) == expected
+    assert f"每小時最多 {expected[0]} 次" in fresh.SPACE_NOTICE
+    assert f"每 24 小時最多 {expected[1]} 次" in fresh.SPACE_NOTICE
+
+
+def test_space_writes_no_trace_or_grounding_log(monkeypatch, tmp_path):
+    """頁面說明 Space 不把問題與回答寫入紀錄檔；本機維持原本的紀錄。"""
+    monkeypatch.setattr(app, "LOGS_DIR", tmp_path)
+    calls = _stub_pipeline(monkeypatch, is_space=True)
+    app.handle_question("幾歲可以申請長照服務", "gemini", "gtaide", 0)
+    assert calls[0][1]["trace_writer"] is False
+    assert list(tmp_path.rglob("*")) == []
+
+    calls = _stub_pipeline(monkeypatch, is_space=False)
+    app.handle_question("幾歲可以申請長照服務", "gemini", "gtaide", 0)
+    assert calls[0][1]["trace_writer"] is None
+    assert (tmp_path / "grounding" / "gemini.jsonl").exists()
+
+
+def test_launch_disables_run_history_and_uploads():
+    tree = ast.parse((REPO_ROOT / "app.py").read_text(encoding="utf-8"))
+    launches = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute) and node.func.attr == "launch"
+    ]
+    assert len(launches) == 1
+    options = {kw.arg: kw.value for kw in launches[0].keywords}
+    assert ast.literal_eval(options["run_history"]) is False
+    assert ast.literal_eval(options["max_file_size"]) == 1
 
 
 def test_space_provider_choices_exclude_ollama(monkeypatch):

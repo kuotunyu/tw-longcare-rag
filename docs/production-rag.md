@@ -59,13 +59,20 @@ confusion matrix 與各 route latency 在 `docs/eval/production/route_results.js
 
 `OpenTelemetryAdapter` 是無外部服務依賴的選配橋接；測試只用 fake/in-memory
 tracer。`TracePolicy` 支援 deterministic sampling、常見台灣電話/身分證/
-email/地址 best-effort redaction、query SHA-256 與 atomic retention pruning。
+email/地址 best-effort redaction、query SHA-256（去識別化之後才計算）與
+atomic retention pruning。
 環境變數為 `RAG_TRACE_SAMPLE_RATE`、`RAG_TRACE_REDACT_PII`、
 `RAG_TRACE_RETENTION_DAYS`、`RAG_TRACE_KEEP_ERRORS`。Redaction 不是完整 DLP；
-部署端仍需限制檔案存取權限。
+部署端仍需限制檔案存取權限。`app.py` 偵測到 Hugging Face Space（`SPACE_ID`）時
+不寫入 trace 與 grounding 紀錄，上述設定只在其他環境生效。
 
 `PipelineBudget` 固定 `max_refinements ∈ {0,1}`、一個 generation call，預設
 `max_total_tokens=16000`。沒有無上限 agent loop，也沒有 web fallback。
+
+`app.py` 在 Space 上另有題數上限：所有訪客合計預設每小時 40 次、每 24 小時
+200 次，可用環境變數 `LONGCARE_DEMO_HOURLY_QUESTIONS`、
+`LONGCARE_DEMO_DAILY_QUESTIONS` 調整；無效或非正數的值會用回預設值。計數只在
+程序記憶體內，重啟後重新計算。每個問題最多 500 字，每個瀏覽器分頁最多 20 次。
 
 ## Baseline-serving shadow mode
 
