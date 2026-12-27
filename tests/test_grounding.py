@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from twlongcare.grounding import (
     GroundingResult,
     REFUSAL_FINAL_TEXT,
@@ -107,15 +109,15 @@ def test_citation_does_not_merge_across_paragraph_boundary() -> None:
 
 # ---------- 過濾規則 ----------
 
-def test_short_sentence_filtered() -> None:
+def test_standalone_acknowledgement_filtered() -> None:
     assert split_sentences("是的。\n這句話的長度足夠被保留下來測試。") == [
         "這句話的長度足夠被保留下來測試。"
     ]
 
 
-def test_citation_only_length_excludes_bracket_chars() -> None:
-    """<8 字判定用內容長度（扣除引用），不能靠塞長長的法規名充數。"""
-    assert not _is_substantive("補助多。[長期照顧服務申請及給付辦法 §12]")
+def test_short_claims_are_checked_but_citations_alone_are_not() -> None:
+    assert not _is_substantive("[長期照顧服務申請及給付辦法 §12]。")
+    assert _is_substantive("補助多。[長期照顧服務申請及給付辦法 §12]")
     assert _is_substantive("補助金額很充分。[長期照顧服務申請及給付辦法 §12]")
 
 
@@ -162,6 +164,31 @@ _FAKE_ARTICLES = [
     ("乙法", "2", "乙法第二條內容"),
     ("丙法", "3", "丙法第三條內容"),
 ]
+
+
+@pytest.mark.parametrize("condition", [
+    "不得重複請領。[甲法 §1]",
+    "不得併用。",
+    "額度依附表規定，細節建議撥打 1966 洽詢。[甲法 §1]",
+    "查無明確法源，但本項仍受限制。[甲法 §1]",
+])
+def test_short_or_mixed_claims_require_a_verdict(monkeypatch, condition):
+    import twlongcare.grounding as g
+
+    monkeypatch.setattr(g, "dedup_articles", lambda *_: _FAKE_ARTICLES)
+    first = "申請人得提出申請。[甲法 §1]"
+    text = first + "\n" + condition
+    model = _FakeModel('[{"index":1,"supported":true,"context_no":1},'
+                       '{"index":2,"supported":true,"context_no":1}]')
+    kept = apply_grounding(text, [], None, model)
+    assert kept.final_text == text
+    assert [v.sentence for v in kept.verdicts] == [first, condition]
+
+    missing = _FakeModel('[{"index":1,"supported":true,"context_no":1}]')
+    result = apply_grounding(text, [], None, missing)
+    assert result.final_text == first
+    assert result.removed_count == 1
+    assert not result.verdicts[1].supported
 
 
 def test_apply_grounding_removes_unsupported_and_keeps_paragraph_shape(monkeypatch) -> None:
@@ -219,6 +246,54 @@ def test_apply_grounding_context_no_out_of_range_treated_as_unsupported(monkeypa
     result = apply_grounding(text, retrieved=[], lookup=None, model=model)
     assert result.final_text == REFUSAL_FINAL_TEXT
     assert result.removed_count == 1
+
+
+@pytest.mark.parametrize("item", [
+    {"index": 1, "supported": "false", "context_no": 1},
+    {"index": 1, "supported": 1, "context_no": 1},
+    {"index": 1, "supported": True, "context_no": 0},
+    {"index": 1, "supported": True, "context_no": -1},
+    {"index": 1, "supported": True, "context_no": 1.4},
+    {"index": 1, "supported": True, "context_no": True},
+    {"index": 1, "supported": True, "context_no": "1"},
+    {"index": 1, "supported": True},
+    {"index": True, "supported": True, "context_no": 1},
+    {"index": "1", "supported": True, "context_no": 1},
+    {"index": 1.4, "supported": True, "context_no": 1},
+    {"index": None, "supported": True, "context_no": 1},
+    {"index": 1, "supported": True, "context_no": float("inf")},
+    1,
+    None,
+])
+def test_invalid_judge_fields_do_not_support_a_sentence(monkeypatch, item):
+    import twlongcare.grounding as g
+
+    monkeypatch.setattr(g, "dedup_articles", lambda *_: _FAKE_ARTICLES)
+    result = apply_grounding(
+        "這是一句需要核對來源的完整敘述。", [], None, _FakeModel(json.dumps([item]))
+    )
+    assert result.final_text == REFUSAL_FINAL_TEXT
+    assert result.removed_count == 1
+    assert result.verdicts[0].article_no is None
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_ambiguous_or_missing_index_only_removes_that_sentence(monkeypatch, duplicate):
+    import twlongcare.grounding as g
+
+    monkeypatch.setattr(g, "dedup_articles", lambda *_: _FAKE_ARTICLES)
+    first = "第一句沒有唯一有效的判定。"
+    second = "第二句有唯一的判定和來源。"
+    items = [{"index": 2, "supported": True, "context_no": 3}]
+    if duplicate:
+        items.extend([
+            {"index": 1, "supported": False, "context_no": None},
+            {"index": 1, "supported": True, "context_no": 1},
+        ])
+    result = apply_grounding(first + second, [], None, _FakeModel(json.dumps(items)))
+    assert result.final_text == second
+    assert result.removed_count == 1
+    assert [v.article_no for v in result.verdicts] == [None, "丙法 §3"]
 
 
 def _rc(rerank_score: float | None) -> RetrievedChunk:

@@ -6,8 +6,8 @@
 2. 段落內按「。！？」切句，但跳過「」『』（）巢狀引號/括號內的標點（不切）
 3. 句尾的方括號引用 [...]（可能多個相連、可能夾雜多餘句號，如
    "……補助。[老人福利法 §15]。"）一律併回前一個真句子，不獨立成句
-4. 過濾：<8 字的片段（citation 不計入字數）、無中文內容的片段、
-   樣板句（拒答語、「請撥打1966」轉介語）不送查核——這些不含法律主張
+4. 扣除引用後，無中文內容與單純的應答、拒答、轉介樣板不送查核。
+   短句和附帶轉介的實質內容仍須判定，以免漏掉例外或限制。
 
 Judge 設計：一次呼叫送出全部候選句 + top-5 條文全文，回 JSON verdict array，
 每句附「真正支持它的 article_no」。Phase 2 驗收實測到兩種真實案例，judge
@@ -36,11 +36,11 @@ _SENTENCE_END = "。！？"
 _CITATION_ONLY_RE = re.compile(r"^(?:\[[^\[\]]+\][。！？]?)+$")
 _CITATION_STRIP_RE = re.compile(r"\[[^\[\]]+\]")
 _HAN_RE = re.compile(r"[一-鿿]")
-_REFUSAL_PREFIXES = (REFUSAL_TEXT,)
-_HOTLINE_RE = re.compile(r"1966")
-_REFERRAL_HINT_RE = re.compile(r"建議|洽詢|撥打|專人")
-
-MIN_SENTENCE_CHARS = 8
+# 只比對完整樣板。含有「1966」或以拒答語開頭的句子仍可能包含實質主張。
+_REFERRAL_RE = re.compile(
+    r"(?:若您?需要確認(?:天數)?細節[，,])?"
+    r"(?:建議|請)您?(?:可以|可)?撥打1966(?:長照服務專線|專線)?(?:洽詢|諮詢)?"
+)
 
 
 def _raw_split(paragraph: str) -> list[str]:
@@ -80,22 +80,20 @@ def _merge_citation_tails(parts: list[str]) -> list[str]:
     return merged
 
 
-def _is_template_sentence(text: str) -> bool:
-    stripped = text.strip()
-    if any(stripped.startswith(p) for p in _REFUSAL_PREFIXES):
+def is_refusal_text(text: str) -> bool:
+    """只識別完整的拒答或專線轉介，保留附帶其他主張的句子供查核。"""
+    content = re.sub(r"\s+", "", text).rstrip(_SENTENCE_END)
+    if content == REFUSAL_TEXT:
         return True
-    if _HOTLINE_RE.search(stripped) and _REFERRAL_HINT_RE.search(stripped):
-        return True
-    return False
+    referral = content.removeprefix(REFUSAL_TEXT).lstrip("。！？，,")
+    return _REFERRAL_RE.fullmatch(referral) is not None
 
 
 def _is_substantive(text: str) -> bool:
     content_only = _CITATION_STRIP_RE.sub("", text).strip()
-    if len(content_only) < MIN_SENTENCE_CHARS:
+    if not _HAN_RE.search(content_only) or content_only.rstrip(_SENTENCE_END) == "是的":
         return False
-    if not _HAN_RE.search(content_only):
-        return False
-    return not _is_template_sentence(text)
+    return not is_refusal_text(content_only)
 
 
 def _split_with_paragraphs(text: str) -> list[tuple[int, str]]:
@@ -286,22 +284,33 @@ def _judge_batch(
     if items is None:
         raise JudgeUnavailable(f"judge 呼叫/解析連續失敗（重試 {retries} 次）：{last_err}")
 
-    by_index = {int(item["index"]): item for item in items if "index" in item}
+    # 同一索引的衝突判定不可由回覆順序決定。只剔除無法唯一對應的句子。
+    by_index: dict[int, dict | None] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("index")
+        if type(index) is int and 1 <= index <= len(sentences):
+            by_index[index] = None if index in by_index else item
 
     verdicts: list[SentenceVerdict] = []
     for i, s in enumerate(sentences, start=1):
         item = by_index.get(i)
         if item is None:
-            verdicts.append(SentenceVerdict(s, False, None, "judge 未回覆此句判定"))
+            reason = "judge 重複判定此句" if i in by_index else "judge 未回覆此句判定"
+            verdicts.append(SentenceVerdict(s, False, None, reason))
             continue
-        supported = bool(item.get("supported", False))
+        # JSON 布林值不能當作整數編號，也不能把字串 "false" 當成支持。
+        number = item.get("context_no")
+        supported = (
+            item.get("supported") is True
+            and type(number) is int
+            and 1 <= number <= len(articles)
+        )
         article_no = None
         if supported:
-            try:
-                name, no, _content = articles[int(item.get("context_no")) - 1]
-                article_no = f"{name} §{no}"
-            except (TypeError, ValueError, IndexError):
-                supported = False  # context_no 指到不存在的條文，視同無支持
+            name, no, _content = articles[number - 1]
+            article_no = f"{name} §{no}"
         verdicts.append(SentenceVerdict(
             sentence=s,
             supported=supported,
