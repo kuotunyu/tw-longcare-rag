@@ -13,7 +13,6 @@ from twlongcare.confidence import (
     extract_required_articles,
     grade_retrieval,
 )
-from twlongcare.generate import LawsLookup
 from twlongcare.evidence import build_evidence_plan
 from twlongcare.knowledge_base import (
     active_laws_path,
@@ -166,6 +165,101 @@ def test_pipeline_executes_at_most_one_refinement(monkeypatch):
     assert retriever.refine_calls == 1
     assert result.trace["refinement_count"] == 1
     assert result.trace["confidence_gate"]["decision"] == "answer"
+
+
+@pytest.mark.parametrize("case", ["removed", "unavailable", "partial", "template"])
+def test_post_generation_refusal_matches_trace(monkeypatch, case):
+    import twlongcare.pipeline as pipeline
+    from types import SimpleNamespace
+    from twlongcare.grounding import REFUSAL_FINAL_TEXT
+
+    first = "第一句有足夠長度供系統查核。"
+    second = "第二句並沒有參考條文支持。"
+    retriever = _BoundedRetriever()
+    monkeypatch.setattr(retriever, "retrieve", lambda query: [_chunk("L0070040-1", 0.85)])
+    lookup = SimpleNamespace(full_article=lambda *_: None)
+
+    def invoke(_messages):
+        if case == "unavailable":
+            raise RuntimeError("synthetic judge failure")
+        return SimpleNamespace(content=json.dumps([
+            {"index": 1, "supported": case == "partial", "context_no": 1},
+            {"index": 2, "supported": False, "context_no": None},
+        ]))
+
+    judge = SimpleNamespace(invoke=invoke)
+    monkeypatch.setattr(pipeline, "make_rewrite_model", lambda *args: judge)
+    monkeypatch.setattr(pipeline, "make_chat_model", lambda *args: object())
+    monkeypatch.setattr(pipeline, "rewrite_query", lambda *args, **kwargs: "查詢")
+    generated = REFUSAL_FINAL_TEXT if case == "template" else first + second
+    monkeypatch.setattr(pipeline, "gen_answer", lambda *args, **kwargs: generated)
+    result = run_pipeline(
+        "長照機構設立有什麼規定？", retriever, lookup, trace_writer=False
+    )
+    refused = case != "partial"
+    assert result.answer_text == (REFUSAL_FINAL_TEXT if refused else first)
+    assert result.refused is refused
+    assert result.trace["final_status"] == ("refused" if refused else "answered")
+    assert bool(result.grounding_error) is (case == "unavailable")
+    assert result.grounding is not None
+    assert result.trace["grounding"]["removed_count"] == result.grounding_removed_count
+    assert result.grounding.removed_count == {"removed": 2, "partial": 1}.get(case, 0)
+
+
+@pytest.mark.parametrize(("text", "refused"), [
+    ("查無明確法源。", True),
+    ("查無明確法源，建議您撥打 1966 長照服務專線洽詢。", True),
+    ("查無明確法源，但本項仍受限制。", False),
+])
+def test_disabled_grounding_reports_only_pure_refusals(monkeypatch, text, refused):
+    import twlongcare.pipeline as pipeline
+
+    retriever = _BoundedRetriever()
+    monkeypatch.setattr(retriever, "retrieve", lambda query: [_chunk("L0070040-1", 0.85)])
+    monkeypatch.setattr(pipeline, "make_rewrite_model", lambda *args: object())
+    monkeypatch.setattr(pipeline, "make_chat_model", lambda *args: object())
+    monkeypatch.setattr(pipeline, "rewrite_query", lambda *args, **kwargs: "查詢")
+    monkeypatch.setattr(pipeline, "gen_answer", lambda *args, **kwargs: text)
+    result = run_pipeline(
+        "長照機構設立有什麼規定？", retriever, None, use_grounding=False, trace_writer=False
+    )
+    assert result.answer_text == text
+    assert result.refused is refused
+    assert result.trace["final_status"] == ("refused" if refused else "answered")
+
+
+@pytest.mark.parametrize("case", ["no_chapters", "invalid", "cited_refusal", "partial"])
+def test_chapter_summary_refusal_and_trace(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import twlongcare.pipeline as pipeline
+    import twlongcare.structured as structured
+    from twlongcare.grounding import REFUSAL_FINAL_TEXT
+
+    chapters = [{"law_name": "甲法", "chapter": "第一章總則", "summary": "摘要",
+                 "article_lo": "1", "article_hi": "3"}]
+    monkeypatch.setattr(structured, "load_chapter_summaries",
+                        lambda _: [] if case == "no_chapters" else chapters)
+    valid = "摘要有依據。[甲法 第一章總則]"
+
+    def invoke(_messages):
+        assert case != "no_chapters"
+        text = "查無明確法源。[甲法 第一章總則]" if case == "cited_refusal" else "沒有任何來源。"
+        if case == "partial":
+            text += "\n" + valid
+        return SimpleNamespace(content=text)
+
+    model = SimpleNamespace(invoke=invoke)
+    monkeypatch.setattr(pipeline, "make_chat_model", lambda *args: model)
+    result = run_pipeline(
+        "長照法整體在規範什麼？", _BoundedRetriever(), None, trace_writer=False
+    )
+    refused = case != "partial"
+    assert result.overview
+    assert result.refused is refused
+    assert result.answer_text == (REFUSAL_FINAL_TEXT if refused else valid)
+    assert result.trace["final_status"] == ("refused" if refused else "answered")
+    assert result.trace["grounding"]["removed_paragraphs"] == (0 if case == "no_chapters" else 1)
 
 
 def test_pipeline_budget_rejects_an_unbounded_loop():

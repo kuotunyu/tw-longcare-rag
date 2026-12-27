@@ -30,6 +30,7 @@ from .grounding import (
     JudgeUnavailable,
     REFUSAL_FINAL_TEXT,
     apply_grounding,
+    is_refusal_text,
     should_refuse_before_generation,
 )
 from .observability import JsonlTraceWriter, QueryTrace, TokenUsage, utc_now
@@ -49,7 +50,7 @@ class PipelineResult:
     refused: bool = False
     overview: bool = False  # 彙總型問題走結構化路由（不經 RAG，無引用可列）
     answer_text: str = ""
-    grounding: GroundingResult | None = None  # 未跑 grounding 或拒答時為 None
+    grounding: GroundingResult | None = None  # 只有未執行逐句查核時才為 None
     grounding_error: str | None = None
     route: RouteResult | None = None
     confidence_gate: GateResult | None = None
@@ -293,8 +294,10 @@ def _run_pipeline_impl(
     def record_retry() -> None:
         trace.retry_count += 1
 
-    def finish(result: PipelineResult, status: str) -> PipelineResult:
-        trace.final_status = status
+    def finish(result: PipelineResult) -> PipelineResult:
+        # 檢索通過後，逐句查核或章節驗證仍可能拒答。以最終回覆同步介面與紀錄。
+        result.refused = result.refused or is_refusal_text(result.answer_text)
+        trace.final_status = "refused" if result.refused else "answered"
         trace.completed_at = utc_now()
         trace.latency_ms["total"] = round((perf_counter() - started) * 1000, 3)
         result.trace = trace.to_dict()
@@ -311,7 +314,7 @@ def _run_pipeline_impl(
         return finish(PipelineResult(
             question=question, rewritten_query=question,
             overview=True, answer_text=META_RESPONSE, route=route,
-        ), "answered")
+        ))
 
     if route.route == QueryRoute.STRUCTURED:
         progress("[router] 偵測到整部法規彙總問題，改走結構化目錄（不經檢索）")
@@ -320,7 +323,7 @@ def _run_pipeline_impl(
             overview=True,
             answer_text=build_law_overview(route.matched_pcodes[0]),
             route=route,
-        ), "answered")
+        ))
 
     if (
         route.route == QueryRoute.GLOBAL_OR_MULTI_HOP
@@ -340,11 +343,11 @@ def _run_pipeline_impl(
             "removed_paragraphs": removed,
         }
         if removed:
-            progress(f"[router] 章節引用驗證移除 {removed} 段（引用了未提供的章節）")
+            progress(f"[router] 章節引用驗證移除 {removed} 段（缺少有效章節引用或內容）")
         return finish(PipelineResult(
             question=question, rewritten_query=question,
             overview=True, answer_text=text, route=route,
-        ), "answered")
+        ))
 
     progress("[1/5] Query 改寫…")
     rewrite_model = make_rewrite_model(provider, settings, ollama_model)
@@ -534,7 +537,7 @@ def _run_pipeline_impl(
             trace.retrieval = _retrieval_records(retrieved)
             trace.retrieval_diagnostics = {"attempts": diagnostic_attempts}
             trace.graph_expansion = _graph_records(related)
-            return finish(result, "refused")
+            return finish(result)
     else:
         gate = grade_retrieval(signals, refinement_count=0, policy=gate_policy)
         result.confidence_gate = gate
@@ -549,7 +552,7 @@ def _run_pipeline_impl(
                 trace.retrieval = _retrieval_records(retrieved)
                 trace.retrieval_diagnostics = {"attempts": diagnostic_attempts}
                 trace.graph_expansion = _graph_records(related)
-                return finish(result, "refused")
+                return finish(result)
 
             if budget.max_refinements < 1:
                 result.refused = True
@@ -558,7 +561,7 @@ def _run_pipeline_impl(
                 trace.retrieval = _retrieval_records(retrieved)
                 trace.retrieval_diagnostics = {"attempts": diagnostic_attempts}
                 trace.graph_expansion = _graph_records(related)
-                return finish(result, "refused")
+                return finish(result)
 
             progress("[gate] 檢索信心不足，執行唯一一次 query refinement…")
             refine_started = perf_counter()
@@ -619,7 +622,7 @@ def _run_pipeline_impl(
             trace.retrieval = _retrieval_records(retrieved)
             trace.retrieval_diagnostics = {"attempts": diagnostic_attempts}
             trace.graph_expansion = _graph_records(related)
-            return finish(result, "refused")
+            return finish(result)
 
     trace.retrieval = _retrieval_records(retrieved)
     trace.retrieval_diagnostics = {"attempts": diagnostic_attempts}
@@ -633,12 +636,12 @@ def _run_pipeline_impl(
         result.refused = True
         result.answer_text = REFUSAL_FINAL_TEXT
         trace.confidence_gate["execution"] = "token_budget_exhausted"
-        return finish(result, "refused")
+        return finish(result)
 
     # 注意：result.retrieved 始終保留實際檢索結果，供 trace 與除錯。
     if result.refused:
         progress("[4/5] 檢索分數低於拒答門檻，略過生成…")
-        return finish(result, "refused")
+        return finish(result)
 
     progress("[4/5] 生成回答…")
     model = make_chat_model(provider, settings, ollama_model)
@@ -665,7 +668,7 @@ def _run_pipeline_impl(
             )
         except JudgeUnavailable as e:
             # 查核本身失敗時，寧可拒答也不放行未查核內容（信任優先於可用性）
-            grounding_result = GroundingResult(text, REFUSAL_FINAL_TEXT, [], -1)
+            grounding_result = GroundingResult(text, REFUSAL_FINAL_TEXT)
             result.grounding_error = str(e)
         trace.latency_ms["grounding"] = round(
             (perf_counter() - grounding_started) * 1000, 3
@@ -692,4 +695,4 @@ def _run_pipeline_impl(
             "rewritten_sentences": [],
         }
 
-    return finish(result, "answered")
+    return finish(result)

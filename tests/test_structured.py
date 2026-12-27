@@ -138,6 +138,23 @@ def test_verify_chapter_citations_removes_hallucinated_chapter():
     assert "罰鍰" in cleaned
 
 
+def test_chapter_paragraphs_need_complete_in_scope_citations():
+    chapters = [{"law_name": "甲法", "chapter": "第一章總則"},
+                {"law_name": "乙法", "chapter": "全文"}]
+    good = "兩者有不同規定。[甲法 第一章總則][乙法 全文]"
+    invalid = [
+        "未標明出處。",
+        "改用條號。[甲法 §999]",
+        "沒有分隔。[甲法第一章總則]",
+        "只提供一章。[甲法 全文]",
+        "真偽混雜。[甲法 第一章總則][乙法 §1]",
+        "括號殘缺。[甲法 第一章總則][乙法 全文",
+        "[甲法 第一章總則]。",
+    ]
+    text = "\n".join([good, *invalid])
+    assert verify_chapter_citations(text, chapters) == (good, len(invalid))
+
+
 # ---------- 目錄生成 ----------
 
 def test_overview_chaptered_law():

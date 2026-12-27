@@ -31,7 +31,7 @@ Phase 3 已驗證可靠的區間（一部法最多 7 段摘要，而非 72 條�
 逐條精確查核）。**v1 刻意不重跑完整 CRAG 逐句查核**（摘要本身不是
 `RetrievedChunk`，套用需要改造 grounding.py 核心函式，風險與本次工作量
 不成比例）；改用較輕量的確定性防線：`verify_chapter_citations()` 逐段
-檢查引用的章節是否真的在餵給模型的 context 範圍內，不在範圍內就整段
+檢查每段至少有一個章節引用，且都在提供給模型的範圍內，否則整段
 移除（寧可誤刪不可放行捏造，與拒答門檻同一原則）。完整 CRAG 整合記入
 未來工作。
 """
@@ -179,16 +179,25 @@ def verify_chapter_citations(text: str, chapters: list[dict]) -> tuple[str, int]
     （寧可誤刪不可放行捏造，與拒答門檻同一原則；v1 用段落而非逐句，
     完整 CRAG 整合記入未來工作，見模組 docstring）。回傳 (清理後文字, 移除段數)。
     """
+    from .grounding import is_refusal_text
+
     valid = {(c["law_name"], c["chapter"]) for c in chapters}
-    valid |= {(c["law_name"], "全文") for c in chapters}  # 未分章時的寫法
     paragraphs = [p for p in text.replace("\r\n", "\n").split("\n") if p.strip()]
 
     kept: list[str] = []
     removed = 0
     for para in paragraphs:
         citations = _CHAPTER_CITATION_RE.findall(para)
-        bad = [c for c in citations if c not in valid]
-        if bad:
+        # 每一段都要有可核對的出處。有效引用不能掩蓋同段殘缺或格式錯誤的引用。
+        body = _CHAPTER_CITATION_RE.sub("", para)
+        if (
+            not citations
+            or any(c not in valid for c in citations)
+            or "[" in body
+            or "]" in body
+            or is_refusal_text(body)
+            or not re.search(r"[\u4e00-\u9fff]", body)
+        ):
             removed += 1
             continue
         kept.append(para)
@@ -202,11 +211,12 @@ def answer_global_question(
     落在 Phase 3 已驗證地端模型可靠的規模。"""
     from langchain_core.messages import HumanMessage, SystemMessage
 
+    from .grounding import REFUSAL_FINAL_TEXT
     from .llm_text import extract_text
 
     chapters = load_chapter_summaries(pcodes)
     if not chapters:
-        return "查無明確法源。建議撥打 1966 長照服務專線洽詢。", 0
+        return REFUSAL_FINAL_TEXT, 0
 
     context = build_global_context(chapters)
     messages = [
@@ -219,7 +229,7 @@ def answer_global_question(
     text = extract_text(reply.content).strip()
     cleaned, removed = verify_chapter_citations(text, chapters)
     if not cleaned.strip():
-        return "查無明確法源。建議撥打 1966 長照服務專線洽詢。", removed
+        return REFUSAL_FINAL_TEXT, removed
     return cleaned, removed
 
 
